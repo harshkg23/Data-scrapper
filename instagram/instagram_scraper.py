@@ -1,13 +1,19 @@
 """
-Instagram Hashtag Scraper for Mutual Fund Related Posts
-Scrapes Instagram posts from specified hashtags and filters them based on mutual fund keywords.
+Instagram Scraper for Mutual Fund Related Posts - Commenter Profile Extractor
+Scrapes Instagram posts from a profile, filters posts based on mutual fund keywords,
+and extracts user profiles who commented on those posts.
+
+WORKFLOW:
+1. Fetch posts from Instagram profile (e.g., @mutualfundswithgroww)
+2. Filter posts that contain mutual fund keywords
+3. Extract commenter profiles from filtered posts
+4. Save commenter profiles with post context to filtered_posts.json
 
 IMPORTANT NOTES:
-- Instagram REQUIRES authentication (login) to access hashtag data
-- Even with login, Instagram may block automated hashtag access (403 errors)
-- Anonymous access to hashtags is no longer possible
-- Alternative: Use Instagram's official Graph API (requires business account + app registration)
-- Or: Scrape posts from specific user profiles instead of hashtags
+- Instagram REQUIRES authentication (login) to access comments
+- Rate limiting is handled with delays and jitter to avoid blocks
+- Comments may be rate-limited - script saves partial progress
+- Use session file authentication for best results
 """
 
 import instaloader
@@ -19,6 +25,7 @@ import sys
 import getpass
 import os
 import time
+import random
 
 
 # ==================== CONFIGURATION ====================
@@ -26,15 +33,19 @@ import time
 # Keywords to search for in post captions
 MUTUAL_FUND_KEYWORDS = [
     "mutual fund",
+    "mutual funds",
     "sip",
+    "systematic investment plan",
     "nav",
+    "net asset value",
+    "portfolio",
+    "portfolio construction",
+    "investment",
+    "investing",
     "equity fund",
     "debt fund",
     "index fund",
     "elss",
-    "mutual funds",
-    "systematic investment plan",
-    "net asset value",
     "tax saving",
     "tax saving fund",
     "large cap",
@@ -63,8 +74,13 @@ API_MAX_POSTS = None  # Process first N posts (None = process all posts in file)
 FETCH_POSTS_FIRST = True  # Fetch posts from Instagram before processing
 FETCH_FROM_PROFILE = "mutualfundswithgroww"  # Profile to fetch posts from
 FETCH_POSTS_COUNT = 50  # Number of posts to fetch
-# NOTE: With 10-second delays, fetching 50 posts takes ~8-10 minutes
-# Reduce FETCH_POSTS_COUNT if you want faster results (e.g., 20 posts = ~3-4 minutes)
+# NOTE: With 15-20 second delays, fetching 50 posts takes ~13-17 minutes
+# Increase gradually if rate limits are not hit
+# Use smaller batches to avoid getting blocked!
+
+# Comment extraction configuration
+EXTRACT_COMMENTER_PROFILES = True  # Extract commenter profiles instead of post authors
+MAX_COMMENTS_PER_POST_TO_EXTRACT = 100  # Maximum comments to extract per post (None for all)
 
 # PROFILE_EXPANSION_MODE: Discover mutual fund profiles automatically
 #   - Starts with seed profiles (known mutual fund accounts)
@@ -95,10 +111,12 @@ MAX_RELATED_PROFILES = 20
 
 # Rate limiting configuration (to avoid Instagram blocks)
 # IMPORTANT: Instagram has strict rate limits. Increase these if getting blocked:
-DELAY_BETWEEN_POSTS = 10  # Seconds to wait between posts (recommended: 10-15 seconds)
-DELAY_BETWEEN_PROFILES = 30  # Seconds to wait between profiles (recommended: 30-60 seconds)
-RATE_LIMIT_WAIT = 600  # Wait 10 minutes if Instagram says "wait a few minutes"
-MAX_RETRIES = 2  # Maximum retries for rate limit errors (reduce to avoid long waits)
+DELAY_BETWEEN_POSTS = 15  # Base seconds to wait between posts (recommended: 15-20 seconds)
+DELAY_BETWEEN_POSTS_JITTER = 5  # Random jitter to add (makes requests more human-like)
+DELAY_BETWEEN_PROFILES = 60  # Seconds to wait between profiles (recommended: 60+ seconds)
+RATE_LIMIT_WAIT = 1800  # Wait 30 minutes if Instagram says "wait a few minutes" (increased from 10)
+MAX_RETRIES = 1  # Maximum retries for rate limit errors (reduced to avoid long waits)
+RATE_LIMIT_COOLDOWN = 3600  # Wait 1 hour before retrying after rate limit (seconds)
 
 # Comment discovery configuration
 MAX_COMMENTS_PER_POST = 50  # Maximum comments to check per post
@@ -571,9 +589,10 @@ def discover_profiles_from_seeds(loader: instaloader.Instaloader, seed_profiles:
                 if post_count >= max_posts_per_seed:
                     break
                 
-                # Add delay between posts to avoid rate limiting
+                # Add delay between posts to avoid rate limiting (with jitter)
                 if post_count > 0:
-                    time.sleep(DELAY_BETWEEN_POSTS)
+                    delay = get_delay_with_jitter(DELAY_BETWEEN_POSTS, DELAY_BETWEEN_POSTS_JITTER)
+                    time.sleep(delay)
                 
                 post_count += 1
                 
@@ -1215,14 +1234,70 @@ def save_api_json_auto(api_file: str, api_data: dict) -> bool:
         print(f"❌ Error saving JSON file: {e}")
         return False
 
-def fetch_posts_from_instagram(profile_name: str, max_posts: int = 50) -> Dict:
+def get_delay_with_jitter(base_delay: int, jitter: int = 0) -> float:
+    """
+    Get delay time with random jitter to make requests more human-like.
+    
+    Args:
+        base_delay: Base delay in seconds
+        jitter: Maximum random jitter to add in seconds
+        
+    Returns:
+        Delay time with jitter
+    """
+    if jitter > 0:
+        return base_delay + random.uniform(0, jitter)
+    return float(base_delay)
+
+
+def save_partial_progress(api_file: str, edges: List[Dict], post_count: int):
+    """
+    Save partial progress when rate-limited.
+    
+    Args:
+        api_file: Path to save the JSON file
+        edges: List of post edges to save
+        post_count: Number of posts fetched so far
+    """
+    if not edges:
+        return
+    
+    try:
+        api_response = {
+            "data": {
+                "xdt_api__v1__feed__user_timeline_graphql_connection": {
+                    "edges": edges
+                }
+            },
+            "_metadata": {
+                "partial_fetch": True,
+                "posts_fetched": post_count,
+                "timestamp": datetime.now().isoformat(),
+                "note": "Partial data saved due to rate limiting"
+            }
+        }
+        
+        with open(api_file, 'w', encoding='utf-8') as f:
+            json.dump(api_response, f, indent=2, ensure_ascii=False)
+        
+        file_size_mb = os.path.getsize(api_file) / (1024 * 1024)
+        print(f"  💾 Saved partial progress: {post_count} posts to {api_file}")
+        print(f"  📁 File size: {file_size_mb:.2f} MB")
+        print(f"  ⏰ You can continue fetching later or use this partial data")
+    except Exception as e:
+        print(f"  ⚠️  Could not save partial progress: {e}")
+
+
+def fetch_posts_from_instagram(profile_name: str, max_posts: int = 50, api_file: str = None) -> Dict:
     """
     Fetch posts from Instagram profile and convert to API response format.
-    Handles rate limiting with delays and retries.
+    Handles rate limiting with delays, jitter, and retries.
+    Saves partial progress when rate-limited.
     
     Args:
         profile_name: Instagram username to fetch posts from
         max_posts: Maximum number of posts to fetch
+        api_file: Path to save API response (optional, used for partial saves)
         
     Returns:
         Dictionary in API response format
@@ -1231,7 +1306,8 @@ def fetch_posts_from_instagram(profile_name: str, max_posts: int = 50) -> Dict:
     print("📥 FETCHING POSTS FROM INSTAGRAM")
     print("=" * 60)
     print(f"📊 Fetching {max_posts} posts from @{profile_name}...")
-    print("   (Adding delays to avoid rate limiting...)\n")
+    print(f"   Using {DELAY_BETWEEN_POSTS}-{DELAY_BETWEEN_POSTS + DELAY_BETWEEN_POSTS_JITTER}s delays with jitter")
+    print("   (Random delays make requests look more human-like...)\n")
     
     # Initialize instaloader
     loader = instaloader.Instaloader(
@@ -1257,15 +1333,16 @@ def fetch_posts_from_instagram(profile_name: str, max_posts: int = 50) -> Dict:
         edges = []
         post_count = 0
         retry_count = 0
-        max_retries = 3
+        consecutive_errors = 0
         
         for post in profile.get_posts():
             if post_count >= max_posts:
                 break
             
-            # Add delay between posts to avoid rate limiting
+            # Add delay between posts with random jitter (except for first post)
             if post_count > 0:
-                time.sleep(DELAY_BETWEEN_POSTS)
+                delay = get_delay_with_jitter(DELAY_BETWEEN_POSTS, DELAY_BETWEEN_POSTS_JITTER)
+                time.sleep(delay)
             
             try:
                 post_count += 1
@@ -1308,25 +1385,36 @@ def fetch_posts_from_instagram(profile_name: str, max_posts: int = 50) -> Dict:
                 })
                 
                 retry_count = 0  # Reset retry count on success
+                consecutive_errors = 0  # Reset consecutive error count
                 
-                if post_count % 10 == 0:
+                if post_count % 5 == 0:
                     print(f"  ✓ Fetched {post_count}/{max_posts} posts...")
                     
             except Exception as e:
                 error_str = str(e).lower()
+                consecutive_errors += 1
                 
                 # Check for rate limiting
                 if "401" in error_str or "unauthorized" in error_str or "wait a few minutes" in error_str:
-                    retry_count += 1
-                    if retry_count <= max_retries:
-                        wait_time = RATE_LIMIT_WAIT * retry_count
-                        print(f"\n  ⚠️  Rate limited! Waiting {wait_time // 60} minutes before retry {retry_count}/{max_retries}...")
-                        time.sleep(wait_time)
-                        continue  # Retry this post
-                    else:
-                        print(f"\n  ❌ Rate limit exceeded after {post_count} posts")
-                        print(f"     Instagram is blocking requests. Saving {post_count} posts we got so far...")
-                        break
+                    print(f"\n  ⚠️  Rate limited at post {post_count}!")
+                    
+                    # Save partial progress
+                    if edges and api_file:
+                        save_partial_progress(api_file, edges, post_count)
+                    
+                    # Don't retry immediately - Instagram needs time
+                    print(f"  ⏸️  Instagram is blocking requests.")
+                    print(f"  💡 Recommendations:")
+                    print(f"     - Wait {RATE_LIMIT_COOLDOWN // 60} minutes before trying again")
+                    print(f"     - Use the partial data saved in {api_file} if available")
+                    print(f"     - Reduce FETCH_POSTS_COUNT to {max(10, max_posts // 2)} for next run")
+                    break
+                elif consecutive_errors >= 3:
+                    # Too many consecutive errors - likely rate limited
+                    print(f"\n  ⚠️  Multiple consecutive errors - possible rate limiting")
+                    if edges and api_file:
+                        save_partial_progress(api_file, edges, post_count)
+                    break
                 else:
                     # Other errors - just skip this post
                     if post_count <= 5:
@@ -1357,8 +1445,8 @@ def fetch_posts_from_instagram(profile_name: str, max_posts: int = 50) -> Dict:
         error_str = str(e).lower()
         if "401" in error_str or "unauthorized" in error_str or "wait a few minutes" in error_str:
             print(f"❌ Rate limited! Instagram is blocking requests.")
-            print(f"   Please wait {RATE_LIMIT_WAIT // 60} minutes and try again")
-            print(f"   Or use existing api_response.json file if you have one")
+            print(f"   Please wait {RATE_LIMIT_COOLDOWN // 60} minutes before trying again")
+            print(f"   Or use existing {API_JSON_FILE} file if you have one")
         else:
             print(f"❌ Error fetching posts: {e}")
         return {}
@@ -1382,7 +1470,7 @@ def extract_profiles_from_api_json(api_file: str, max_posts: int = None) -> List
     # Fetch posts first if enabled
     if FETCH_POSTS_FIRST and FETCH_FROM_PROFILE:
         print(f"\n📥 Step 1: Fetching posts from Instagram...")
-        api_data = fetch_posts_from_instagram(FETCH_FROM_PROFILE, FETCH_POSTS_COUNT)
+        api_data = fetch_posts_from_instagram(FETCH_FROM_PROFILE, FETCH_POSTS_COUNT, api_file)
         
         if not api_data or not api_data.get("data"):
             print("\n⚠️  Failed to fetch posts from Instagram (rate limited)")
@@ -1430,6 +1518,15 @@ def extract_profiles_from_api_json(api_file: str, max_posts: int = None) -> List
         try:
             with open(api_file, 'r', encoding='utf-8') as f:
                 data = json.load(f)
+            
+            # Check if this is a partial file with metadata
+            if "_metadata" in data and data["_metadata"].get("partial_fetch"):
+                posts_fetched = data["_metadata"].get("posts_fetched", 0)
+                timestamp = data["_metadata"].get("timestamp", "unknown")
+                print(f"  ℹ️  Found partial data from previous run:")
+                print(f"     Posts fetched: {posts_fetched}")
+                print(f"     Timestamp: {timestamp}")
+                print(f"     You can continue with this data or fetch more posts")
         except json.JSONDecodeError as e:
             print(f"❌ Invalid JSON: {e}")
             return []
@@ -1465,7 +1562,7 @@ def extract_profiles_from_api_json(api_file: str, max_posts: int = None) -> List
     
     # Extract post codes and filter
     posts = []
-    for edge in edges:
+    for idx, edge in enumerate(edges, 1):
         node = edge.get("node", {})
         code = node.get("code")
         if not code:
@@ -1474,26 +1571,33 @@ def extract_profiles_from_api_json(api_file: str, max_posts: int = None) -> List
         caption_obj = node.get("caption", {})
         caption = caption_obj.get("text", "") if isinstance(caption_obj, dict) else str(caption_obj)
         
+        is_relevant = contains_keyword_api(caption, MUTUAL_FUND_KEYWORDS)
         posts.append({
             "code": code,
             "caption": caption,
             "pk": node.get("pk"),
-            "is_relevant": contains_keyword_api(caption, MUTUAL_FUND_KEYWORDS)
+            "is_relevant": is_relevant
         })
+        
+        # Debug output for first few posts
+        if idx <= 3:
+            caption_preview = caption[:100].replace('\n', ' ') if caption else "(no caption)"
+            match_status = "✓ MATCH" if is_relevant else "✗ No match"
+            print(f"  [{idx}] {match_status}: {code} - {caption_preview}...")
     
     relevant_posts = [p for p in posts if p["is_relevant"]]
-    print(f"✓ Found {len(relevant_posts)} mutual fund related posts\n")
+    print(f"\n✓ Found {len(relevant_posts)} mutual fund related posts out of {len(posts)} total posts\n")
     
     if not relevant_posts:
         print("⚠️  No mutual fund related posts found!")
         return []
     
-    # Initialize instaloader
+    # Initialize instaloader with comment downloading enabled
     print("🔧 Initializing instaloader...")
     loader = instaloader.Instaloader(
         download_pictures=False,
         download_videos=False,
-        download_comments=False,
+        download_comments=True,  # Enable comments to extract commenter profiles
         save_metadata=False
     )
     
@@ -1505,48 +1609,193 @@ def extract_profiles_from_api_json(api_file: str, max_posts: int = None) -> List
         except:
             print("⚠️  Could not load session, continuing without login")
     
-    # Fetch profiles
-    print(f"\n📥 Fetching profiles for {len(relevant_posts)} posts...\n")
+    # Extract commenter profiles or post author profiles
+    if EXTRACT_COMMENTER_PROFILES:
+        print(f"\n💬 Extracting commenter profiles from {len(relevant_posts)} posts...")
+        print(f"   Max comments per post: {MAX_COMMENTS_PER_POST_TO_EXTRACT or 'All'}\n")
+        profiles = extract_commenter_profiles(loader, relevant_posts)
+    else:
+        print(f"\n📥 Fetching post author profiles for {len(relevant_posts)} posts...\n")
+        profiles = []
+        seen_usernames = set()
+        
+        for idx, post_info in enumerate(relevant_posts, 1):
+            code = post_info["code"]
+            
+            if idx % 5 == 0 or idx == 1:
+                print(f"[{idx}/{len(relevant_posts)}] Processing: {code}")
+            
+            try:
+                post = instaloader.Post.from_shortcode(loader.context, code)
+                profile = post.owner_profile
+                
+                username = profile.username
+                if username and username not in seen_usernames:
+                    seen_usernames.add(username)
+                    profiles.append({
+                        "username": username,
+                        "full_name": profile.full_name or "",
+                        "pk": str(profile.userid),
+                        "profile_pic_url": profile.profile_pic_url,
+                        "is_verified": profile.is_verified,
+                        "follower_count": profile.followers,
+                        "following_count": profile.followees,
+                        "biography": profile.biography or "",
+                        "source": "post_author",
+                        "post_code": code,
+                        "post_caption": post_info["caption"][:200]
+                    })
+                    print(f"  ✓ Found: @{username}")
+                
+                # Add delay
+                if idx % 3 == 0:
+                    time.sleep(2)
+            except Exception as e:
+                if idx <= 5:
+                    print(f"  ⚠️  Error: {str(e)[:50]}")
+                continue
+    
+    print(f"\n✅ Found {len(profiles)} profiles")
+    return profiles
+
+
+def extract_commenter_profiles(loader: instaloader.Instaloader, relevant_posts: List[Dict]) -> List[Dict]:
+    """
+    Extract commenter profiles from relevant posts.
+    
+    Args:
+        loader: Instaloader instance with comments enabled
+        relevant_posts: List of post dictionaries with code and caption
+        
+    Returns:
+        List of commenter profile dictionaries
+    """
     profiles = []
     seen_usernames = set()
+    total_comments_processed = 0
     
     for idx, post_info in enumerate(relevant_posts, 1):
         code = post_info["code"]
         
-        if idx % 5 == 0 or idx == 1:
-            print(f"[{idx}/{len(relevant_posts)}] Processing: {code}")
+        print(f"[{idx}/{len(relevant_posts)}] Processing post: {code}")
+        print(f"  Post caption: {post_info['caption'][:80]}...")
         
         try:
+            # Get post object
             post = instaloader.Post.from_shortcode(loader.context, code)
-            profile = post.owner_profile
             
-            username = profile.username
-            if username and username not in seen_usernames:
-                seen_usernames.add(username)
-                profiles.append({
-                    "username": username,
-                    "full_name": profile.full_name or "",
-                    "pk": str(profile.userid),
-                    "profile_pic_url": profile.profile_pic_url,
-                    "is_verified": profile.is_verified,
-                    "follower_count": profile.followers,
-                    "following_count": profile.followees,
-                    "biography": profile.biography or "",
-                    "source": "post_author",
-                    "post_code": code,
-                    "post_caption": post_info["caption"][:200]
-                })
-                print(f"  ✓ Found: @{username}")
+            # Get post author info for context
+            post_author = post.owner_username
+            post_url = f"https://www.instagram.com/p/{code}/"
             
-            # Add delay
-            if idx % 3 == 0:
-                time.sleep(2)
+            # Extract comments
+            comment_count = 0
+            comments_found = 0
+            
+            try:
+                for comment in post.get_comments():
+                    if MAX_COMMENTS_PER_POST_TO_EXTRACT and comment_count >= MAX_COMMENTS_PER_POST_TO_EXTRACT:
+                        break
+                    
+                    comment_count += 1
+                    total_comments_processed += 1
+                    
+                    # Get commenter profile
+                    if comment.owner:
+                        commenter_username = comment.owner.username
+                        
+                        # Skip if we've already seen this commenter
+                        if commenter_username and commenter_username not in seen_usernames:
+                            seen_usernames.add(commenter_username)
+                            
+                            try:
+                                # Get full profile information
+                                commenter_profile = instaloader.Profile.from_username(loader.context, commenter_username)
+                                
+                                profiles.append({
+                                    "username": commenter_username,
+                                    "full_name": commenter_profile.full_name or "",
+                                    "pk": str(commenter_profile.userid),
+                                    "profile_pic_url": commenter_profile.profile_pic_url,
+                                    "is_verified": commenter_profile.is_verified,
+                                    "follower_count": commenter_profile.followers,
+                                    "following_count": commenter_profile.followees,
+                                    "biography": commenter_profile.biography or "",
+                                    "source": "commenter",
+                                    "post_code": code,
+                                    "post_url": post_url,
+                                    "post_author": post_author,
+                                    "post_caption": post_info["caption"][:200],
+                                    "comment_text": comment.text[:200] if comment.text else "",
+                                    "comment_likes": comment.likes_count if hasattr(comment, 'likes_count') else 0
+                                })
+                                comments_found += 1
+                                print(f"  ✓ Commenter {comments_found}: @{commenter_username}")
+                                
+                                # Small delay to avoid rate limiting
+                                if comments_found % 5 == 0:
+                                    time.sleep(1)
+                                    
+                            except Exception as e:
+                                # If we can't get full profile, still add basic info
+                                # (username already in seen_usernames, so we add basic entry)
+                                profiles.append({
+                                    "username": commenter_username,
+                                    "full_name": "",
+                                    "pk": "",
+                                    "profile_pic_url": "",
+                                    "is_verified": False,
+                                    "follower_count": 0,
+                                    "following_count": 0,
+                                    "biography": "",
+                                    "source": "commenter",
+                                    "post_code": code,
+                                    "post_url": post_url,
+                                    "post_author": post_author,
+                                    "post_caption": post_info["caption"][:200],
+                                    "comment_text": comment.text[:200] if comment.text else "",
+                                    "comment_likes": 0,
+                                    "error": f"Could not fetch full profile: {str(e)[:50]}"
+                                })
+                                comments_found += 1
+                                print(f"  ✓ Commenter {comments_found}: @{commenter_username} (basic info only - {str(e)[:30]})")
+                                continue
+                    
+                    # Progress indicator
+                    if comment_count % 20 == 0:
+                        print(f"    Processed {comment_count} comments, found {comments_found} unique commenters...")
+                
+                print(f"  ✅ Post {code}: {comment_count} comments processed, {comments_found} unique commenters found")
+                
+            except Exception as e:
+                error_str = str(e).lower()
+                if "401" in error_str or "unauthorized" in error_str or "wait a few minutes" in error_str:
+                    print(f"  ⚠️  Rate limited while fetching comments. Moving to next post...")
+                else:
+                    print(f"  ⚠️  Error fetching comments: {str(e)[:100]}")
+                continue
+            
+            # Add delay between posts to avoid rate limiting
+            if idx < len(relevant_posts):
+                delay = get_delay_with_jitter(DELAY_BETWEEN_POSTS, DELAY_BETWEEN_POSTS_JITTER)
+                print(f"  ⏸️  Waiting {delay:.1f}s before next post...\n")
+                time.sleep(delay)
+            
         except Exception as e:
-            if idx <= 5:
-                print(f"  ⚠️  Error: {str(e)[:50]}")
-            continue
+            error_str = str(e).lower()
+            if "401" in error_str or "unauthorized" in error_str or "wait a few minutes" in error_str:
+                print(f"  ⚠️  Rate limited! Skipping this post...")
+                print(f"  💡 Wait {RATE_LIMIT_COOLDOWN // 60} minutes before trying again\n")
+                break
+            else:
+                print(f"  ⚠️  Error processing post {code}: {str(e)[:100]}")
+                continue
     
-    print(f"\n✅ Found {len(profiles)} profiles")
+    print(f"\n📊 Summary:")
+    print(f"   Posts processed: {len(relevant_posts)}")
+    print(f"   Total comments processed: {total_comments_processed}")
+    print(f"   Unique commenters found: {len(profiles)}")
+    
     return profiles
 
 
@@ -1559,30 +1808,56 @@ def main():
         if API_JSON_MODE and API_JSON_FILE:
             # Process API JSON response
             print("📌 API JSON MODE: Processing Instagram API response")
-            print("   Extracting profiles from API JSON file...")
+            if EXTRACT_COMMENTER_PROFILES:
+                print("   Extracting COMMENTER profiles from posts in API JSON file...")
+            else:
+                print("   Extracting post author profiles from API JSON file...")
             profiles = extract_profiles_from_api_json(API_JSON_FILE, API_MAX_POSTS)
             
             if profiles:
-                # Convert profiles to post format for compatibility
-                filtered_posts = []
-                for profile in profiles:
-                    filtered_posts.append({
-                        "post_id": profile.get("post_code"),
-                        "url": f"https://www.instagram.com/p/{profile.get('post_code')}/",
-                        "username": profile.get("username"),
-                        "caption": profile.get("post_caption", ""),
-                        "source_profile": profile.get("username"),
-                        "profile_info": {
+                # Convert profiles to output format
+                if EXTRACT_COMMENTER_PROFILES:
+                    # Format for commenter profiles
+                    filtered_posts = []
+                    for profile in profiles:
+                        filtered_posts.append({
+                            "username": profile.get("username"),
                             "full_name": profile.get("full_name"),
                             "follower_count": profile.get("follower_count"),
+                            "following_count": profile.get("following_count"),
                             "is_verified": profile.get("is_verified"),
-                            "biography": profile.get("biography")
-                        }
-                    })
+                            "biography": profile.get("biography"),
+                            "profile_pic_url": profile.get("profile_pic_url"),
+                            "source": "commenter",
+                            "post_code": profile.get("post_code"),
+                            "post_url": profile.get("post_url"),
+                            "post_author": profile.get("post_author"),
+                            "post_caption": profile.get("post_caption", ""),
+                            "comment_text": profile.get("comment_text", ""),
+                            "comment_likes": profile.get("comment_likes", 0)
+                        })
+                    print(f"\n✅ Successfully extracted {len(profiles)} commenter profiles!")
+                else:
+                    # Format for post author profiles (legacy)
+                    filtered_posts = []
+                    for profile in profiles:
+                        filtered_posts.append({
+                            "post_id": profile.get("post_code"),
+                            "url": f"https://www.instagram.com/p/{profile.get('post_code')}/",
+                            "username": profile.get("username"),
+                            "caption": profile.get("post_caption", ""),
+                            "source_profile": profile.get("username"),
+                            "profile_info": {
+                                "full_name": profile.get("full_name"),
+                                "follower_count": profile.get("follower_count"),
+                                "is_verified": profile.get("is_verified"),
+                                "biography": profile.get("biography")
+                            }
+                        })
+                    print(f"\n✅ Successfully extracted {len(profiles)} post author profiles!")
                 
                 # Save results
                 save_results(filtered_posts, OUTPUT_FILE)
-                print(f"\n✅ Successfully extracted {len(profiles)} profiles!")
                 return
             else:
                 print("\n⚠️  No profiles found from API JSON")
